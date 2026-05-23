@@ -54,13 +54,6 @@ if CONFIG["OS_TARGET"] == "Android" and CONFIG["TARGET_CPU"] in (
     UNIFIED_SOURCES += [
         "core/ProfilerCPUFreq-linux-android.cpp",
         "gecko/nsProfiler.cpp",
-        "lul/AutoObjectMapper.cpp",
-        "lul/LulCommon.cpp",
-        "lul/LulDwarf.cpp",
-        "lul/LulDwarfSummariser.cpp",
-        "lul/LulElf.cpp",
-        "lul/LulMain.cpp",
-        "lul/platform-linux-lul.cpp",
     ]
     if CONFIG["TARGET_CPU"] == "aarch64":
         SOURCES += [
@@ -93,13 +86,6 @@ elif CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] in (
     UNIFIED_SOURCES += [
         "core/ProfilerCPUFreq-linux-android.cpp",
         "gecko/nsProfiler.cpp",
-        "lul/AutoObjectMapper.cpp",
-        "lul/LulCommon.cpp",
-        "lul/LulDwarf.cpp",
-        "lul/LulDwarfSummariser.cpp",
-        "lul/LulElf.cpp",
-        "lul/LulMain.cpp",
-        "lul/platform-linux-lul.cpp",
     ]
     if CONFIG["TARGET_CPU"] == "x86_64":
         UNIFIED_SOURCES += [
@@ -123,13 +109,6 @@ elif CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] in (
 elif CONFIG["OS_TARGET"] == "FreeBSD" and CONFIG["TARGET_CPU"] in ("aarch64", "x86_64"):
     UNIFIED_SOURCES += [
         "gecko/nsProfiler.cpp",
-        "lul/AutoObjectMapper.cpp",
-        "lul/LulCommon.cpp",
-        "lul/LulDwarf.cpp",
-        "lul/LulDwarfSummariser.cpp",
-        "lul/LulElf.cpp",
-        "lul/LulMain.cpp",
-        "lul/platform-linux-lul.cpp",
     ]
     if not CONFIG["MOZ_CRASHREPORTER"]:
         SOURCES += [
@@ -217,6 +196,7 @@ TESTING_JS_MODULES += ["tests/ProfilerTestUtils.sys.mjs"]
 
 UNIFIED_SOURCES += [
     "core/ChromeProfilerCounter.cpp",
+    "core/InProcessUnwinder.cpp",
     "core/MicroGeckoProfiler.cpp",
     "core/ProfileAdditionalInformation.cpp",
     "core/ProfilerBindings.cpp",

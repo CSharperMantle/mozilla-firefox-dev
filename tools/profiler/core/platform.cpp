@@ -28,6 +28,7 @@
 
 #include "GeckoProfiler.h"
 #include "GeckoProfilerReporter.h"
+#include "InProcessUnwinder.h"
 #include "PageInformation.h"
 #include "PowerCounters.h"
 #include "ProfileBuffer.h"
@@ -182,6 +183,10 @@ BOOL WINAPI GetThreadInformation(
 
 #endif
 
+#ifdef MOZ_GECKO_PROFILER_UNWIND
+#  define HAVE_NATIVE_UNWIND
+#endif
+
 // Win32 builds always have frame pointers, so FramePointerStackWalk() always
 // works.
 #if defined(GP_PLAT_x86_windows)
@@ -219,36 +224,9 @@ BOOL WINAPI GetThreadInformation(
 #  include "EHABIStackWalk.h"
 #endif
 
-// Linux/BSD builds use LUL, which uses DWARF info to unwind stacks.
-#if defined(GP_PLAT_amd64_linux) || defined(GP_PLAT_x86_linux) ||           \
-    defined(GP_PLAT_amd64_android) || defined(GP_PLAT_x86_android) ||       \
-    defined(GP_PLAT_mips64_linux) || defined(GP_PLAT_arm64_linux) ||        \
-    defined(GP_PLAT_arm64_android) || defined(GP_PLAT_amd64_freebsd) ||     \
-    defined(GP_PLAT_arm64_freebsd) || defined(GP_PLAT_loongarch64_linux) || \
-    defined(GP_PLAT_riscv64_linux)
-#  define HAVE_NATIVE_UNWIND
-#  define USE_LUL_STACKWALK
-#  include "lul/LulMain.h"
-#  include "lul/platform-linux-lul.h"
-
-// On linux we use LUL for periodic samples and synchronous samples, but we use
-// FramePointerStackWalk for backtrace samples when MOZ_PROFILING is enabled.
-// (See the comment at the top of the file for a definition of
-// periodic/synchronous/backtrace.).
-//
-// FramePointerStackWalk can produce incomplete stacks when the current entry is
-// in a shared library without framepointers, however LUL can take a long time
-// to initialize, which is undesirable for consumers of
-// profiler_suspend_and_sample_thread like the Background Hang Reporter.
-#  if defined(MOZ_PROFILING)
-#    define USE_FRAME_POINTER_STACK_WALK
-#  endif
-#endif
-
 // We can only stackwalk without expensive initialization on platforms which
-// support FramePointerStackWalk or MozStackWalk. LUL Stackwalking requires
-// initializing LUL, and EHABIStackWalk requires initializing EHABI, both of
-// which can be expensive.
+// support FramePointerStackWalk or MozStackWalk. EHABIStackWalk requires
+// initializing EHABI, which can be expensive.
 #if defined(USE_FRAME_POINTER_STACK_WALK) || defined(USE_MOZ_STACK_WALK)
 #  define HAVE_FASTINIT_NATIVE_UNWIND
 #endif
@@ -851,10 +829,6 @@ class CorePS {
         ,
         mAsyncSignalControlThread(nullptr)
 #endif
-#ifdef USE_LUL_STACKWALK
-        ,
-        mLul(nullptr)
-#endif
   {
     MOZ_ASSERT(NS_IsMainThread(),
                "CorePS must be created from the main thread");
@@ -863,9 +837,6 @@ class CorePS {
   ~CorePS() {
 #if defined(GECKO_PROFILER_ASYNC_POSIX_SIGNAL_CONTROL)
     delete mAsyncSignalControlThread;
-#endif
-#ifdef USE_LUL_STACKWALK
-    delete sInstance->mLul;
 #endif
     delete mMaybeBandwidthCounter;
   }
@@ -888,7 +859,7 @@ class CorePS {
   static bool Exists() { return !!sInstance; }
 
   static void AddSizeOf(PSLockRef, MallocSizeOf aMallocSizeOf,
-                        size_t& aProfSize, size_t& aLulSize) {
+                        size_t& aProfSize) {
     MOZ_ASSERT(sInstance);
 
     aProfSize += aMallocSizeOf(sInstance);
@@ -909,12 +880,6 @@ class CorePS {
     // - CorePS::mRegisteredPages itself (its elements' children are
     // measured above)
     // - CorePS::mCounters (non-owning pointers, measured by their owners)
-
-#if defined(USE_LUL_STACKWALK)
-    if (lul::LUL* lulPtr = sInstance->mLul; lulPtr) {
-      aLulSize += lulPtr->SizeOfIncludingThis(aMallocSizeOf);
-    }
-#endif
   }
 
   // No PSLockRef is needed for this field because it's immutable.
@@ -1022,18 +987,6 @@ class CorePS {
     }
   }
 
-#ifdef USE_LUL_STACKWALK
-  static lul::LUL* Lul() {
-    MOZ_RELEASE_ASSERT(sInstance);
-    return sInstance->mLul;
-  }
-  static void SetLul(UniquePtr<lul::LUL> aLul) {
-    MOZ_RELEASE_ASSERT(sInstance);
-    MOZ_RELEASE_ASSERT(
-        sInstance->mLul.compareExchange(nullptr, aLul.release()));
-  }
-#endif
-
   PS_GET_AND_SET(const nsACString&, ProcessName)
   PS_GET_AND_SET(const nsACString&, ETLDplus1)
 #if !defined(XP_WIN)
@@ -1114,12 +1067,6 @@ class CorePS {
 #if defined(GECKO_PROFILER_ASYNC_POSIX_SIGNAL_CONTROL)
   // Background thread for communicating with async signal handlers
   AsyncSignalControlThread* mAsyncSignalControlThread;
-#endif
-
-#ifdef USE_LUL_STACKWALK
-  // LUL's state. Null prior to the first activation, non-null thereafter.
-  // Owned by this CorePS.
-  mozilla::Atomic<lul::LUL*> mLul;
 #endif
 
   // Process name, provided by child process initialization code.
@@ -1794,6 +1741,14 @@ class ActivePS {
 
   PS_GET_AND_SET(bool, IsPaused)
 
+  // Brings the framehop-based unwinder up to date for a sampling pass, and
+  // returns whether the pass walks native stacks with it. This runs on the
+  // sampler thread, before any thread is suspended.
+  static bool PrepareUnwinderForSampling(PSLockRef lock) {
+    MOZ_ASSERT(sInstance);
+    return FeatureStackWalk(lock) && profiler::RefreshInProcessUnwinder();
+  }
+
   // True if sampling is paused (though generic `SetIsPaused()` or specific
   // `SetIsSamplingPaused()`).
   static bool IsSamplingPaused(PSLockRef lock) {
@@ -2199,6 +2154,8 @@ static const char* const kMainThreadName = "GeckoMain";
 #  define UNWINDING_REGS_HAVE_RA_T3
 #elif defined(GP_PLAT_riscv64_linux)
 #  define UNWINDING_REGS_HAVE_RA_T0
+#elif defined(GP_PLAT_mips64_linux) || defined(GP_PLAT_mips64_android)
+#  define UNWINDING_REGS_HAVE_RA
 #endif
 
 // The registers used for stack unwinding and a few other sampling purposes.
@@ -2233,6 +2190,8 @@ class Registers {
 #elif defined(UNWINDING_REGS_HAVE_RA_T0)
   Address mRA{nullptr};  // Return address register.
   Address mT0{nullptr};  // Temp for frame pointer.
+#elif defined(UNWINDING_REGS_HAVE_RA)
+  Address mRA{nullptr};  // Return address register.
 #endif
 
 #if defined(GP_OS_linux) || defined(GP_OS_android) || defined(GP_OS_freebsd)
@@ -2740,6 +2699,44 @@ static void DoFramePointerBacktrace(
 }
 #endif
 
+#if defined(MOZ_GECKO_PROFILER_UNWIND)
+static void DoProfilerUnwind(
+    profiler::UnwinderWalker& aUnwinder,
+    const ThreadRegistration::UnlockedReaderAndAtomicRWOnThread& aThreadData,
+    const Registers& aRegs, NativeStack& aNativeStack) {
+  uintptr_t start = reinterpret_cast<uintptr_t>(aRegs.mSP);
+  uintptr_t end = reinterpret_cast<uintptr_t>(aThreadData.StackTop());
+  uintptr_t ws = sizeof(void*);
+  start &= ~(ws - 1);
+  end &= ~(ws - 1);
+#  if defined(__aarch64__)
+  aUnwinder.WalkStackAarch64(
+      reinterpret_cast<uintptr_t*>(aNativeStack.mPCs),
+      reinterpret_cast<uintptr_t*>(aNativeStack.mSPs), &aNativeStack.mCount,
+      MAX_NATIVE_FRAMES, reinterpret_cast<size_t>(aRegs.mPC),
+      reinterpret_cast<size_t>(aRegs.mLR), reinterpret_cast<size_t>(aRegs.mFP),
+      reinterpret_cast<uint64_t*>(start), reinterpret_cast<uint64_t*>(end));
+#  elif defined(__x86_64__)
+  aUnwinder.WalkStackX86_64(
+      reinterpret_cast<uintptr_t*>(aNativeStack.mPCs),
+      reinterpret_cast<uintptr_t*>(aNativeStack.mSPs), &aNativeStack.mCount,
+      MAX_NATIVE_FRAMES, reinterpret_cast<size_t>(aRegs.mPC),
+      reinterpret_cast<size_t>(aRegs.mFP), reinterpret_cast<uint64_t*>(start),
+      reinterpret_cast<uint64_t*>(end));
+#  elif (defined(__riscv) && __riscv_xlen == 64) || defined(__loongarch64) || \
+      defined(__mips64)
+  aUnwinder.WalkStackRiscv64LoongArch64Mips64(
+      reinterpret_cast<uintptr_t*>(aNativeStack.mPCs),
+      reinterpret_cast<uintptr_t*>(aNativeStack.mSPs), &aNativeStack.mCount,
+      MAX_NATIVE_FRAMES, reinterpret_cast<size_t>(aRegs.mPC),
+      reinterpret_cast<size_t>(aRegs.mRA), reinterpret_cast<size_t>(aRegs.mFP),
+      reinterpret_cast<uint64_t*>(start), reinterpret_cast<uint64_t*>(end));
+#  else
+#    error "MOZ_GECKO_PROFILER_UNWIND enabled on unsupported architecture"
+#  endif
+}
+#endif
+
 #if defined(USE_MOZ_STACK_WALK)
 static void DoMozStackWalkBacktrace(
     const ThreadRegistration::UnlockedReaderAndAtomicRWOnThread& aThreadData,
@@ -2854,162 +2851,21 @@ static void DoEHABIBacktrace(
 }
 #endif
 
-#ifdef USE_LUL_STACKWALK
-
-static void DoLULBacktrace(
-    const ThreadRegistration::UnlockedReaderAndAtomicRWOnThread& aThreadData,
-    const Registers& aRegs, NativeStack& aNativeStack,
-    StackWalkControl* aStackWalkControlIfSupported) {
-  // WARNING: this function runs within the profiler's "critical section".
-  // WARNING: this function might be called while the profiler is inactive, and
-  //          cannot rely on ActivePS.
-
-  (void)aStackWalkControlIfSupported;  // TODO: Implement.
-
-  const mcontext_t* mc = &aRegs.mContext->uc_mcontext;
-
-  lul::UnwindRegs startRegs;
-  memset(&startRegs, 0, sizeof(startRegs));
-
-#  if defined(GP_PLAT_amd64_linux) || defined(GP_PLAT_amd64_android)
-  startRegs.xip = lul::TaggedUWord(mc->gregs[REG_RIP]);
-  startRegs.xsp = lul::TaggedUWord(mc->gregs[REG_RSP]);
-  startRegs.xbp = lul::TaggedUWord(mc->gregs[REG_RBP]);
-#  elif defined(GP_PLAT_amd64_freebsd)
-  startRegs.xip = lul::TaggedUWord(mc->mc_rip);
-  startRegs.xsp = lul::TaggedUWord(mc->mc_rsp);
-  startRegs.xbp = lul::TaggedUWord(mc->mc_rbp);
-#  elif defined(GP_PLAT_arm_linux) || defined(GP_PLAT_arm_android)
-  startRegs.r15 = lul::TaggedUWord(mc->arm_pc);
-  startRegs.r14 = lul::TaggedUWord(mc->arm_lr);
-  startRegs.r13 = lul::TaggedUWord(mc->arm_sp);
-  startRegs.r12 = lul::TaggedUWord(mc->arm_ip);
-  startRegs.r11 = lul::TaggedUWord(mc->arm_fp);
-  startRegs.r7 = lul::TaggedUWord(mc->arm_r7);
-#  elif defined(GP_PLAT_arm64_linux) || defined(GP_PLAT_arm64_android)
-  startRegs.pc = lul::TaggedUWord(mc->pc);
-  startRegs.x29 = lul::TaggedUWord(mc->regs[29]);
-  startRegs.x30 = lul::TaggedUWord(mc->regs[30]);
-  startRegs.sp = lul::TaggedUWord(mc->sp);
-#  elif defined(GP_PLAT_arm64_freebsd)
-  startRegs.pc = lul::TaggedUWord(mc->mc_gpregs.gp_elr);
-  startRegs.x29 = lul::TaggedUWord(mc->mc_gpregs.gp_x[29]);
-  startRegs.x30 = lul::TaggedUWord(mc->mc_gpregs.gp_lr);
-  startRegs.sp = lul::TaggedUWord(mc->mc_gpregs.gp_sp);
-#  elif defined(GP_PLAT_x86_linux) || defined(GP_PLAT_x86_android)
-  startRegs.xip = lul::TaggedUWord(mc->gregs[REG_EIP]);
-  startRegs.xsp = lul::TaggedUWord(mc->gregs[REG_ESP]);
-  startRegs.xbp = lul::TaggedUWord(mc->gregs[REG_EBP]);
-#  elif defined(GP_PLAT_mips64_linux)
-  startRegs.pc = lul::TaggedUWord(mc->pc);
-  startRegs.sp = lul::TaggedUWord(mc->gregs[29]);
-  startRegs.fp = lul::TaggedUWord(mc->gregs[30]);
-#  elif defined(GP_PLAT_loongarch64_linux)
-  startRegs.ra = lul::TaggedUWord(mc->__gregs[1]);
-  startRegs.sp = lul::TaggedUWord(mc->__gregs[3]);
-  startRegs.fp = lul::TaggedUWord(mc->__gregs[22]);
-  startRegs.s0 = lul::TaggedUWord(mc->__gregs[23]);
-  startRegs.pc = lul::TaggedUWord(mc->__pc);
-#  elif defined(GP_PLAT_riscv64_linux)
-  startRegs.ra = lul::TaggedUWord(mc->__gregs[1]);
-  startRegs.sp = lul::TaggedUWord(mc->__gregs[2]);
-  startRegs.fp = lul::TaggedUWord(mc->__gregs[8]);
-  startRegs.pc = lul::TaggedUWord(mc->__gregs[0]);  // REG_PC
-#  else
-#    error "Unknown plat"
-#  endif
-
-  // Copy up to N_STACK_BYTES from rsp-REDZONE upwards, but not going past the
-  // stack's registered top point.  Do some basic validity checks too.  This
-  // assumes that the TaggedUWord holding the stack pointer value is valid, but
-  // it should be, since it was constructed that way in the code just above.
-
-  // Point the StackImage directly at the target thread's stack, avoiding
-  // memcpy. This is safe because the target thread is
-  // suspended for the duration of the unwind (periodic path) or we are
-  // unwinding our own stack (synchronous path). Sanitizer tools (ASan,
-  // TSan, Valgrind) may report false positives from LUL reading the
-  // stack directly; suppress with appropriate annotations if needed.
-
-  lul::StackImage stackImg;
-
-  {
-#  if defined(GP_PLAT_amd64_linux) || defined(GP_PLAT_amd64_android) || \
-      defined(GP_PLAT_amd64_freebsd)
-    uintptr_t REDZONE_SIZE = 128;
-    uintptr_t start = startRegs.xsp.Value() - REDZONE_SIZE;
-#  elif defined(GP_PLAT_arm_linux) || defined(GP_PLAT_arm_android)
-    uintptr_t REDZONE_SIZE = 0;
-    uintptr_t start = startRegs.r13.Value() - REDZONE_SIZE;
-#  elif defined(GP_PLAT_arm64_linux) || defined(GP_PLAT_arm64_android) || \
-      defined(GP_PLAT_arm64_freebsd)
-    uintptr_t REDZONE_SIZE = 0;
-    uintptr_t start = startRegs.sp.Value() - REDZONE_SIZE;
-#  elif defined(GP_PLAT_x86_linux) || defined(GP_PLAT_x86_android)
-    uintptr_t REDZONE_SIZE = 0;
-    uintptr_t start = startRegs.xsp.Value() - REDZONE_SIZE;
-#  elif defined(GP_PLAT_mips64_linux)
-    uintptr_t REDZONE_SIZE = 0;
-    uintptr_t start = startRegs.sp.Value() - REDZONE_SIZE;
-#  elif defined(GP_PLAT_loongarch64_linux)
-    uintptr_t REDZONE_SIZE = 0;
-    uintptr_t start = startRegs.sp.Value() - REDZONE_SIZE;
-#  elif defined(GP_PLAT_riscv64_linux)
-    uintptr_t REDZONE_SIZE = 0;
-    uintptr_t start = startRegs.sp.Value() - REDZONE_SIZE;
-#  else
-#    error "Unknown plat"
-#  endif
-    uintptr_t end = reinterpret_cast<uintptr_t>(aThreadData.StackTop());
-    uintptr_t ws = sizeof(void*);
-    start &= ~(ws - 1);
-    end &= ~(ws - 1);
-    uintptr_t nToCopy = 0;
-    if (start < end) {
-      nToCopy = end - start;
-      if (nToCopy >= 1024u * 1024u) {
-        nToCopy = 0;
-      } else if (nToCopy > lul::N_STACK_BYTES) {
-        nToCopy = lul::N_STACK_BYTES;
-      }
-    }
-    MOZ_ASSERT(nToCopy <= lul::N_STACK_BYTES);
-    stackImg.mLen = nToCopy;
-    stackImg.mStartAvma = start;
-    stackImg.mContents = reinterpret_cast<uint8_t*>(start);
-  }
-
-  size_t framePointerFramesAcquired = 0;
-  lul::LUL* lul = CorePS::Lul();
-  MOZ_RELEASE_ASSERT(lul);
-  lul->Unwind(reinterpret_cast<uintptr_t*>(aNativeStack.mPCs),
-              reinterpret_cast<uintptr_t*>(aNativeStack.mSPs),
-              &aNativeStack.mCount, &framePointerFramesAcquired,
-              MAX_NATIVE_FRAMES, &startRegs, &stackImg);
-
-  // Update stats in the LUL stats object.  Unfortunately this requires
-  // three global memory operations.
-  lul->mStats.mContext += 1;
-  lul->mStats.mCFI += aNativeStack.mCount - 1 - framePointerFramesAcquired;
-  lul->mStats.mFP += framePointerFramesAcquired;
-}
-
-#endif
-
 #ifdef HAVE_NATIVE_UNWIND
 static void DoNativeBacktrace(
     const ThreadRegistration::UnlockedReaderAndAtomicRWOnThread& aThreadData,
-    const Registers& aRegs, NativeStack& aNativeStack,
-    StackWalkControl* aStackWalkControlIfSupported) {
+    Maybe<profiler::UnwinderWalker>& aUnwinder, const Registers& aRegs,
+    NativeStack& aNativeStack, StackWalkControl* aStackWalkControlIfSupported) {
   // This method determines which stackwalker is used for periodic and
   // synchronous samples. (Backtrace samples are treated differently, see
-  // profiler_suspend_and_sample_thread() for details). The only part of the
-  // ordering that matters is that LUL must precede FRAME_POINTER, because on
-  // Linux they can both be present.
-#  if defined(USE_LUL_STACKWALK)
-  DoLULBacktrace(aThreadData, aRegs, aNativeStack,
-                 aStackWalkControlIfSupported);
-#  elif defined(USE_EHABI_STACKWALK)
+  // profiler_suspend_and_sample_thread() for details).
+#  if defined(MOZ_GECKO_PROFILER_UNWIND)
+  if (aUnwinder) {
+    DoProfilerUnwind(*aUnwinder, aThreadData, aRegs, aNativeStack);
+    return;
+  }
+#  endif
+#  if defined(USE_EHABI_STACKWALK)
   DoEHABIBacktrace(aThreadData, aRegs, aNativeStack,
                    aStackWalkControlIfSupported);
 #  elif defined(USE_FRAME_POINTER_STACK_WALK)
@@ -3018,6 +2874,9 @@ static void DoNativeBacktrace(
 #  elif defined(USE_MOZ_STACK_WALK)
   DoMozStackWalkBacktrace(aThreadData, aRegs, aNativeStack,
                           aStackWalkControlIfSupported);
+#  elif defined(MOZ_GECKO_PROFILER_UNWIND)
+  // The framehop-based unwinder is the only one on this platform, and the
+  // caller didn't pass it in: produce no native frames.
 #  else
 #    error "Invalid configuration"
 #  endif
@@ -3100,6 +2959,7 @@ static inline bool DoSharedSample(
     const ThreadRegistration::UnlockedReaderAndAtomicRWOnThread& aThreadData,
     JsFrame* aJsFrames, const Registers& aRegs, uint64_t aSamplePos,
     uint64_t aBufferRangeStart, ProfileBuffer& aBuffer,
+    Maybe<profiler::UnwinderWalker>& aUnwinder,
     StackCaptureOptions aCaptureOptions = StackCaptureOptions::Full) {
   // WARNING: this function runs within the profiler's "critical section".
 
@@ -3125,7 +2985,7 @@ static inline bool DoSharedSample(
   NativeStack nativeStack{.mCount = 0};
 #if defined(HAVE_NATIVE_UNWIND)
   if (captureNative) {
-    DoNativeBacktrace(aThreadData, aRegs, nativeStack,
+    DoNativeBacktrace(aThreadData, aUnwinder, aRegs, nativeStack,
                       stackWalkControlIfSupported);
 
     MergeStacks(aIsSynchronous, aThreadData, nativeStack, collector, aJsFrames,
@@ -3150,6 +3010,7 @@ static void DoSyncSample(
     uint32_t aFeatures,
     const ThreadRegistration::UnlockedReaderAndAtomicRWOnThread& aThreadData,
     const TimeStamp& aNow, const Registers& aRegs, ProfileBuffer& aBuffer,
+    Maybe<profiler::UnwinderWalker>& aUnwinder,
     StackCaptureOptions aCaptureOptions) {
   // WARNING: this function runs within the profiler's "critical section".
 
@@ -3168,7 +3029,7 @@ static void DoSyncSample(
     // No JSContext, there is no JS frame buffer (and no need for it).
     DoSharedSample(/* aIsSynchronous = */ true, aFeatures, aThreadData,
                    /* aJsFrames = */ nullptr, aRegs, samplePos,
-                   bufferRangeStart, aBuffer, aCaptureOptions);
+                   bufferRangeStart, aBuffer, aUnwinder, aCaptureOptions);
   } else {
     // JSContext is present, we need to lock the thread data to access the JS
     // frame buffer.
@@ -3178,7 +3039,7 @@ static void DoSyncSample(
           [&](const ThreadRegistration::LockedRWOnThread& aLockedThreadData) {
             DoSharedSample(/* aIsSynchronous = */ true, aFeatures, aThreadData,
                            aLockedThreadData.GetJsFrameBuffer(), aRegs,
-                           samplePos, bufferRangeStart, aBuffer,
+                           samplePos, bufferRangeStart, aBuffer, aUnwinder,
                            aCaptureOptions);
           });
     });
@@ -3193,7 +3054,7 @@ static inline bool DoPeriodicSample(
     PSLockRef aLock,
     const ThreadRegistration::UnlockedReaderAndAtomicRWOnThread& aThreadData,
     const Registers& aRegs, uint64_t aSamplePos, uint64_t aBufferRangeStart,
-    ProfileBuffer& aBuffer) {
+    ProfileBuffer& aBuffer, Maybe<profiler::UnwinderWalker>& aUnwinder) {
   // WARNING: this function runs within the profiler's "critical section".
 
   MOZ_RELEASE_ASSERT(ActivePS::Exists(aLock));
@@ -3201,7 +3062,7 @@ static inline bool DoPeriodicSample(
   JsFrameBuffer& jsFrames = CorePS::JsFrames(aLock);
   return DoSharedSample(/* aIsSynchronous = */ false, ActivePS::Features(aLock),
                         aThreadData, jsFrames, aRegs, aSamplePos,
-                        aBufferRangeStart, aBuffer);
+                        aBufferRangeStart, aBuffer, aUnwinder);
 }
 
 #undef UNWINDING_REGS_HAVE_ECX_EDX
@@ -4346,9 +4207,6 @@ static void PrintUsage() {
       "  *Note* This will add a significant pause when gathering data, and\n"
       "  is intended mainly for local development.\n"
       "\n"
-      "  MOZ_PROFILER_LUL_TEST\n"
-      "  If set to any value, runs LUL unit tests at startup.\n"
-      "\n"
       "  This platform %s native unwinding.\n"
       "\n",
 #if defined(HAVE_NATIVE_UNWIND)
@@ -4990,6 +4848,8 @@ void SamplerThread::Run() {
           // (bug 2033816).
           samplingState = SamplingState::SamplingCompleted;
 
+          const bool useUnwinder = ActivePS::PrepareUnwinderForSampling(lock);
+
           // Prevent threads from ending (or starting) and allow access to all
           // OffThreadRef's.
           ThreadRegistry::LockedRegistry lockedRegistry;
@@ -5089,6 +4949,11 @@ void SamplerThread::Run() {
             if (threadStackSampling) {
               ThreadRegistry::OffThreadRef::RWFromAnyThreadWithLock
                   lockedThreadData = offThreadRef.GetLockedRWFromAnyThread();
+              // This may allocate and free, so create it before suspending
+              // the thread, and destroy it after resuming the thread.
+              Maybe<profiler::UnwinderWalker> unwinder =
+                  useUnwinder ? profiler::UnwinderWalker::ForSuspendedThread()
+                              : Nothing();
               // Suspend the thread and collect its stack data in the local
               // buffer.
               mSampler.SuspendAndSampleAndResumeThread(
@@ -5097,7 +4962,7 @@ void SamplerThread::Run() {
                     profiledThreadData->LastSampleHasJitReturnAddrs() =
                         DoPeriodicSample(lock, lockedThreadData.DataCRef(),
                                          aRegs, samplePos, bufferRangeStart,
-                                         localProfileBuffer);
+                                         localProfileBuffer, unwinder);
 
                     // For "eventDelay", we want the input delay - but if
                     // there are no events in the input queue (or even if there
@@ -5287,6 +5152,7 @@ void SamplerThread::Run() {
                         Some(currentEventDelay.ToMilliseconds() +
                              currentEventRunning.ToMilliseconds());
                   });
+              unwinder.reset();
 
               if (threadCPUUtilization) {
                 // Suspending the thread for sampling could have added some
@@ -5343,17 +5209,6 @@ void SamplerThread::Run() {
           }
         }
 
-#if defined(USE_LUL_STACKWALK)
-        // The LUL unwind object accumulates frame statistics. Periodically we
-        // should poke it to give it a chance to print those statistics.  This
-        // involves doing I/O (fprintf, __android_log_print, etc.) and so
-        // can't safely be done from the critical section inside
-        // SuspendAndSampleAndResumeThread, which is why it is done here.
-        lul::LUL* lul = CorePS::Lul();
-        if (lul) {
-          lul->MaybeShowStats();
-        }
-#endif
         TimeStamp threadsSampled = TimeStamp::Now();
 
         {
@@ -5785,13 +5640,12 @@ NS_IMETHODIMP GeckoProfilerReporter::CollectReports(
   MOZ_RELEASE_ASSERT(NS_IsMainThread());
 
   size_t profSize = 0;
-  size_t lulSize = 0;
 
   {
     PSAutoLock lock;
 
     if (CorePS::Exists()) {
-      CorePS::AddSizeOf(lock, GeckoProfilerMallocSizeOf, profSize, lulSize);
+      CorePS::AddSizeOf(lock, GeckoProfilerMallocSizeOf, profSize);
     }
 
     if (ActivePS::Exists(lock)) {
@@ -5799,16 +5653,9 @@ NS_IMETHODIMP GeckoProfilerReporter::CollectReports(
     }
   }
 
-  MOZ_COLLECT_REPORT(
-      "explicit/profiler/profiler-state", KIND_HEAP, UNITS_BYTES, profSize,
-      "Memory used by the Gecko Profiler's global state (excluding memory used "
-      "by LUL).");
-
-#if defined(USE_LUL_STACKWALK)
-  MOZ_COLLECT_REPORT(
-      "explicit/profiler/lul", KIND_HEAP, UNITS_BYTES, lulSize,
-      "Memory used by LUL, a stack unwinder used by the Gecko Profiler.");
-#endif
+  MOZ_COLLECT_REPORT("explicit/profiler/profiler-state", KIND_HEAP, UNITS_BYTES,
+                     profSize,
+                     "Memory used by the Gecko Profiler's global state.");
 
   return NS_OK;
 }
@@ -6313,12 +6160,6 @@ void profiler_init(void* aStackTop) {
     }
 #endif
 
-    // (Linux-only) We could create CorePS::mLul and read unwind info into it
-    // at this point. That would match the lifetime implied by destruction of
-    // it in profiler_shutdown() just below. However, that gives a big delay on
-    // startup, even if no profiling is actually to be done. So, instead, it is
-    // created on demand at the first call to PlatformStart().
-
     const char* startupEnv = getenv("MOZ_PROFILER_STARTUP");
     if (!startupEnv || startupEnv[0] == '\0' ||
         ((startupEnv[0] == '0' || startupEnv[0] == 'N' ||
@@ -6464,6 +6305,10 @@ void profiler_init(void* aStackTop) {
 
     locked_profiler_start(lock, capacity, interval, features, filters.begin(),
                           filters.length(), activeTabID, duration);
+  }
+
+  if (profiler_feature_active(ProfilerFeature::StackWalk)) {
+    profiler::EnsureInProcessUnwinder();
   }
 
   PollJSSamplingForCurrentThread();
@@ -7215,6 +7060,12 @@ RefPtr<GenericPromise> profiler_start(PowerOfTwo32 aCapacity, double aInterval,
 
   ProfilerParent::ProfilerWillStopIfStarted();
 
+  // Create the unwinder before locking the profiler mutex. See
+  // EnsureInProcessUnwinder.
+  if (ProfilerFeature::HasStackWalk(aFeatures)) {
+    profiler::EnsureInProcessUnwinder();
+  }
+
   SamplerThread* samplerThread = nullptr;
   {
     PSAutoLock lock;
@@ -7259,6 +7110,12 @@ void profiler_ensure_started(PowerOfTwo32 aCapacity, double aInterval,
   LOG("profiler_ensure_started");
 
   ProfilerParent::ProfilerWillStopIfStarted();
+
+  // Create the unwinder before locking the profiler mutex. See
+  // EnsureInProcessUnwinder.
+  if (ProfilerFeature::HasStackWalk(aFeatures)) {
+    profiler::EnsureInProcessUnwinder();
+  }
 
   bool startedProfiler = false;
   SamplerThread* samplerThread = nullptr;
@@ -8279,6 +8136,12 @@ bool profiler_capture_backtrace_into(ProfileChunkedBuffer& aChunkedBuffer,
         }
 
         ProfileBuffer profileBuffer(aChunkedBuffer);
+        // Several threads can capture backtraces at the same time, also while
+        // the sampler thread samples.
+        Maybe<profiler::UnwinderWalker> unwinder =
+            ProfilerFeature::HasStackWalk(*maybeFeatures)
+                ? profiler::UnwinderWalker::ForCurrentThread()
+                : Nothing();
 
         Registers regs;
 #if defined(HAVE_NATIVE_UNWIND)
@@ -8289,7 +8152,8 @@ bool profiler_capture_backtrace_into(ProfileChunkedBuffer& aChunkedBuffer,
 
         DoSyncSample(*maybeFeatures,
                      aOnThreadRef.UnlockedReaderAndAtomicRWOnThreadCRef(),
-                     TimeStamp::Now(), regs, profileBuffer, aCaptureOptions);
+                     TimeStamp::Now(), regs, profileBuffer, unwinder,
+                     aCaptureOptions);
 
         return true;
       },
